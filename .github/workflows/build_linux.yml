@@ -14,7 +14,7 @@ jobs:
       date_long: ""
       ver: ""
       ver_pure: ""
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, heavy]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -86,6 +86,14 @@ jobs:
           # with "pathspec 'HEAD' did not match any file(s) known to git".
           # A resolved SHA works fine, so resolve it ourselves.
           head_commit=$(git rev-parse HEAD)
+
+          # Uncapped, the compile runs the 12GiB runner out of memory.
+          manifest=.flatpak/io.github.mjonuschat.PrusaSlicer.yml
+          sed --in-place 's/--parallel $(nproc)/--parallel 6/' "$manifest"
+          if ! grep -q -- '--parallel 6' "$manifest"; then
+            echo "::error::Could not cap the compile jobs; check the build commands in $manifest"
+            exit 1
+          fi
 
           flatpak-builder --show-manifest .flatpak/io.github.mjonuschat.PrusaSlicer.yml | \
             jq --arg depsCommit "$deps_commit" --arg headCommit "$head_commit" \
