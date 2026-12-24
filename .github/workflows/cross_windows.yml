@@ -1,0 +1,128 @@
+name: Cross-build Windows
+
+on:
+  workflow_call:
+
+jobs:
+  compile:
+    name: Cross-compile Windows
+    runs-on: [self-hosted, linux, heavy]
+    environment: ${{ github.event_name == 'pull_request' && 'self-hosted-approval' || '' }}
+    env:
+      IMAGE: zot.sharks-with-lasers.net/mjonuschat/windows-cross@sha256:fce44028df4c1b2d3435bbadd6d2e443dbadd6266a65cfa83f8153f995cd0f71
+      TOOLCHAIN: cmake/boss/toolchain-windows-x64-clangcl.cmake
+    steps:
+      - uses: actions/checkout@v6
+      - name: Identify SDK
+        id: sdk
+        run: echo "id=$(sha256sum /opt/windows-sdk/VERSION | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Start build container
+        run: |
+          docker run -d --name build --memory=10g --memory-swap=10g \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=6 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0="$PWD" \
+            -v "$PWD:$PWD" -w "$PWD" -v /opt/windows-sdk:/opt/windows-sdk:ro \
+            "$IMAGE" sleep infinity
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: deps/build/destdir
+          key: cross-windows_x64-${{ steps.sdk.outputs.id }}-${{ env.IMAGE }}-${{ hashFiles('deps/**', '!deps/build/**', 'build.cmake', env.TOOLCHAIN, 'cmake/toolchain-msvc-ninja.cmake') }}
+      - name: Build dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: docker exec build cmake -P build.cmake -- --os windows --toolchain "$TOOLCHAIN" --target deps
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: deps/build/destdir
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Build app
+        run: docker exec build cmake -P build.cmake -- --os windows --toolchain "$TOOLCHAIN" --no-tests --target slicer
+      - name: Pack app
+        run: docker exec build cmake -DBUILD_DIR=build -DOUTPUT=windows-cross.zip -P cmake/boss/pack-windows-portable.cmake
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-cross-unsigned
+          path: windows-cross.zip
+          compression-level: 0
+          retention-days: 1
+
+  package:
+    name: Package Windows
+    needs: compile
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - name: Checkout CI scripts
+        uses: actions/checkout@v6
+        with:
+          repository: mjonuschat/prusaslicer-ci
+          token: ${{ secrets.CI_REPO_TOKEN }}
+          path: .ci
+      - name: Set version
+        shell: pwsh
+        run: |
+          $versionContent = Get-Content version.inc -Raw
+          if ($versionContent -notmatch 'set\(SLIC3R_VERSION "(.*?)"\)') { throw 'Version not found' }
+          $ver = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { "PR$((Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).number)" } else { "$($matches[1])+BOSS" }
+          "ver=$ver" >> $env:GITHUB_ENV
+          "date=$(Get-Date -Format yyyyMMdd)" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-cross-unsigned
+          path: incoming
+      - name: Stage app
+        shell: pwsh
+        run: |
+          Expand-Archive incoming/windows-cross.zip incoming/unpacked
+          New-Item -ItemType Directory -Force build/src | Out-Null
+          Copy-Item -Recurse incoming/unpacked/PrusaSlicer/* build/src/
+          if (-not (Test-Path build/src/PrusaSlicer.exe)) { throw 'Packaged launcher is missing' }
+      - name: Provide Mesa fallback
+        shell: pwsh
+        working-directory: build/src
+        run: |
+          New-Item -ItemType Directory mesa | Out-Null
+          curl.exe -fL -o mesa.7z https://download.qt.io/development_releases/prebuilt/llvmpipe/windows/opengl32sw-64-mesa_12_0_rc2.7z
+          7z e mesa.7z -omesa opengl32sw.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item mesa/opengl32sw.dll mesa/opengl32.dll
+          Remove-Item mesa.7z
+      - name: Resolve VC++ runtime
+        id: vcrt
+        shell: pwsh
+        run: |
+          $root = "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
+          $crt = Get-ChildItem $root -Directory | Sort-Object Name -Descending | ForEach-Object { Get-ChildItem "$($_.FullName)\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if (-not $crt) { throw 'VC++ runtime not found' }
+          "crt-path=$($crt.FullName)" >> $env:GITHUB_OUTPUT
+      - name: Copy runtime
+        shell: pwsh
+        run: |
+          foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_codecvt_ids.dll')) {
+            Copy-Item -ErrorAction Stop '${{ steps.vcrt.outputs.crt-path }}'/$dll build/src/
+          }
+      - name: Create installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Alias iscc "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          iscc /DBuildDir="${{ github.workspace }}\build\src" /DVersion="${{ env.ver }}" /DVCRedistCRT="${{ steps.vcrt.outputs.crt-path }}" /DOutputDir="${{ github.workspace }}\build" "${{ github.workspace }}\.ci\.github\scripts\installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Pack portable app
+        working-directory: build/src
+        shell: pwsh
+        run: |
+          7z a -tzip "${{ github.workspace }}\build\PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip" resources *.exe *.dll mesa/opengl32.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}
+          path: build/PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PrusaSlicer-Installer-${{ env.ver }}+win64-${{ env.date }}
+          path: build/PrusaSlicer-Installer-*.exe

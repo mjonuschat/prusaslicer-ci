@@ -1,0 +1,139 @@
+name: Cross-build macOS
+
+on:
+  workflow_call:
+    inputs:
+      sign_rehearsal:
+        type: boolean
+        default: false
+
+jobs:
+  compile:
+    name: Cross-compile macOS
+    runs-on: [self-hosted, linux, heavy]
+    environment: ${{ github.event_name == 'pull_request' && 'self-hosted-approval' || '' }}
+    env:
+      IMAGE: zot.sharks-with-lasers.net/mjonuschat/macos-cross@sha256:98f7ba5ca538a76783176b99af094360878129735f92eb95c4a0b4704a946318
+      TOOLCHAIN: cmake/boss/toolchain-macos-arm64-osxcross.cmake
+    steps:
+      - uses: actions/checkout@v6
+      - name: Identify SDK
+        id: sdk
+        run: echo "id=$(sha256sum /opt/macos-sdk/MacOSX15.5.sdk/SDKSettings.plist | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Start build container
+        run: |
+          docker run -d --name build --memory=10g --memory-swap=10g \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=6 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0="$PWD" \
+            -v "$PWD:$PWD" -w "$PWD" -v /opt/macos-sdk:/osxcross/target/SDK:ro \
+            "$IMAGE" sleep infinity
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: deps/build/destdir
+          key: cross-macos_arm64-${{ steps.sdk.outputs.id }}-${{ env.IMAGE }}-${{ hashFiles('deps/**', '!deps/build/**', 'build.cmake', env.TOOLCHAIN) }}
+      - name: Build dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: docker exec build cmake -P build.cmake -- --os macos --arch arm64 --toolchain "$TOOLCHAIN" --target deps
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: deps/build/destdir
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Build app
+        run: docker exec build cmake -P build.cmake -- --os macos --arch arm64 --toolchain "$TOOLCHAIN" --no-tests --target install
+      - name: Pack app
+        run: tar -C build/PrusaSlicer/bin -czf macos-cross.tar.gz PrusaSlicer.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-cross-unsigned
+          path: macos-cross.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  package:
+    name: Package macOS
+    needs: compile
+    runs-on: macos-26
+    environment: self-hosted-approval
+    steps:
+      - uses: actions/checkout@v6
+      - name: Checkout CI scripts
+        uses: actions/checkout@v6
+        with:
+          repository: mjonuschat/prusaslicer-ci
+          token: ${{ secrets.CI_REPO_TOKEN }}
+          path: .ci
+      - name: Set version
+        shell: bash
+        run: |
+          ver_pure=$(grep 'set(SLIC3R_VERSION' version.inc | cut -d '"' -f2)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            ver="PR-${{ github.event.number }}"
+          else
+            ver="$ver_pure+BOSS"
+          fi
+          echo "ver=$ver" >> "$GITHUB_ENV"
+          echo "date=$(date +'%Y%m%d')" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-cross-unsigned
+          path: incoming
+      - name: Unpack app
+        run: |
+          mkdir -p build/PrusaSlicer/bin
+          tar -xzf incoming/macos-cross.tar.gz -C build/PrusaSlicer/bin
+          app=build/PrusaSlicer/bin/PrusaSlicer.app
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$executable"
+      - name: Install rcodesign
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/') || (inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        env:
+          RCODESIGN_VERSION: '0.29.0'
+          RCODESIGN_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
+        run: |
+          archive="apple-codesign-${RCODESIGN_VERSION}-aarch64-apple-darwin"
+          curl -fsSL -o "$RUNNER_TEMP/$archive.tar.gz" "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F${RCODESIGN_VERSION}/$archive.tar.gz"
+          echo "${RCODESIGN_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+      - name: Sign and notarize release
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/') || (inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APPLE_DEV_ACCOUNT: ${{ secrets.APPLE_DEV_ACCOUNT }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          APP_PWD: ${{ secrets.APP_PWD }}
+        run: |
+          set -euo pipefail
+          CERTIFICATE_PATH="$RUNNER_TEMP/build_certificate.p12"
+          PASSWORD_PATH="$RUNNER_TEMP/p12_password"
+          IDENTITY_PATH="$RUNNER_TEMP/signing_identity.pem"
+          trap 'rm -f "$CERTIFICATE_PATH" "$PASSWORD_PATH" "$IDENTITY_PATH"' EXIT
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERTIFICATE_PATH"
+          printf '%s' "$P12_PASSWORD" > "$PASSWORD_PATH"
+          "$(brew --prefix openssl@3)/bin/openssl" pkcs12 -legacy -in "$CERTIFICATE_PATH" -passin file:"$PASSWORD_PATH" -nodes -out "$IDENTITY_PATH"
+          APP="$GITHUB_WORKSPACE/build/PrusaSlicer/bin/PrusaSlicer.app"
+          DMG="PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg"
+          rcodesign sign --pem-file "$IDENTITY_PATH" --code-signature-flags runtime --entitlements-xml-file "$GITHUB_WORKSPACE/.ci/.github/scripts/disable_validation.entitlements" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          ln -s /Applications "$GITHUB_WORKSPACE/build/PrusaSlicer/bin/Applications"
+          hdiutil create -volname PrusaSlicer -srcfolder "$GITHUB_WORKSPACE/build/PrusaSlicer/bin" -ov -format UDZO "$DMG"
+          rcodesign sign --pem-file "$IDENTITY_PATH" --code-signature-flags runtime "$DMG"
+          codesign --verify --strict --verbose=2 "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_DEV_ACCOUNT" --team-id "$TEAM_ID" --password "$APP_PWD" --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+      - name: Package development build
+        if: github.ref != 'refs/heads/boss' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/build/') && !(inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        run: |
+          ln -s /Applications "$GITHUB_WORKSPACE/build/PrusaSlicer/bin/Applications"
+          hdiutil create -volname PrusaSlicer -srcfolder "$GITHUB_WORKSPACE/build/PrusaSlicer/bin" -ov -format UDZO "PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}
+          path: PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg
