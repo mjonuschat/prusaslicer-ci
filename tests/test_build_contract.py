@@ -1,4 +1,4 @@
-"""Check cross-build handoffs against the release artifact contract."""
+"""Check build handoffs against the release artifact contract."""
 import pathlib
 import unittest
 
@@ -11,9 +11,9 @@ def jobs(name):
     return yaml.safe_load((ROOT / '.github/workflows' / name).read_text())['jobs']
 
 
-class CrossContractTests(unittest.TestCase):
+class BuildContractTests(unittest.TestCase):
     def test_windows_packages_all_required_runtime_and_fallback_files(self):
-        package = jobs('cross_windows.yml')['package']
+        package = jobs('build_windows.yml')['package']
         steps = str(package['steps'])
         for name in ('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll',
                      'msvcp140_codecvt_ids.dll', 'mesa/opengl32.dll',
@@ -31,7 +31,7 @@ class CrossContractTests(unittest.TestCase):
         self.assertIn('OutputBaseFilename=PrusaSlicer-Installer-{#Version}', installer)
 
     def test_macos_preserves_app_before_signing_and_release_guard(self):
-        package = jobs('cross_macos.yml')['package']
+        package = jobs('build_macos.yml')['package']
         steps = package['steps']
         names = [step.get('name', '') for step in steps]
         self.assertLess(names.index('Unpack app'), names.index('Sign and notarize release'))
@@ -43,8 +43,8 @@ class CrossContractTests(unittest.TestCase):
         self.assertIn('xcrun stapler validate', signing['run'])
         self.assertNotIn('environment', package)
 
-    def test_cross_compile_gates_pull_requests_and_hashes_toolchains(self):
-        for workflow in ('cross_macos.yml', 'cross_windows.yml'):
+    def test_compile_gates_pull_requests_and_hashes_toolchains(self):
+        for workflow in ('build_macos.yml', 'build_windows.yml'):
             with self.subTest(workflow=workflow):
                 compile_job = jobs(workflow)['compile']
                 sdk = next(step['run'] for step in compile_job['steps'] if step.get('name') == 'Identify SDK')

@@ -4,103 +4,91 @@ on:
   workflow_call:
 
 jobs:
-  build_macos:
+  compile:
     name: Compile
-    runs-on: macos-26
+    runs-on: [self-hosted, linux, heavy]
+    environment: ${{ github.event_name == 'pull_request' && 'self-hosted-approval' || '' }}
     env:
-      date: ""
-      ver: ""
-      ver_pure: ""
-
+      IMAGE: zot.sharks-with-lasers.net/mjonuschat/macos-cross@sha256:98f7ba5ca538a76783176b99af094360878129735f92eb95c4a0b4704a946318
+      TOOLCHAIN: cmake/boss/toolchain-macos-arm64-osxcross.cmake
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+      - name: Identify SDK
+        id: sdk
+        run: |
+          id=$(sha256sum /opt/macos-sdk/MacOSX15.5.sdk/SDKSettings.plist)
+          echo "id=${id:0:16}" >> "$GITHUB_OUTPUT"
+      - name: Start build container
+        run: |
+          docker run -d --name build --memory=10g --memory-swap=10g \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=6 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0="$PWD" \
+            -v "$PWD:$PWD" -w "$PWD" -v /opt/macos-sdk:/osxcross/target/SDK:ro \
+            "$IMAGE" sleep infinity
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: deps/build/destdir
+          key: cross-macos_arm64-${{ steps.sdk.outputs.id }}-${{ env.IMAGE }}-${{ hashFiles('deps/**', '!deps/build/**', 'build.cmake', env.TOOLCHAIN) }}
+      - name: Build dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: docker exec build cmake -P build.cmake -- --os macos --arch arm64 --toolchain "$TOOLCHAIN" --target deps
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: deps/build/destdir
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Build app
+        run: docker exec build cmake -P build.cmake -- --os macos --arch arm64 --toolchain "$TOOLCHAIN" --no-tests --target install
+      - name: Pack app
+        run: tar -C build/PrusaSlicer/bin -czf macos-unsigned.tar.gz PrusaSlicer.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-unsigned
+          path: macos-unsigned.tar.gz
+          compression-level: 0
+          retention-days: 1
 
+  package:
+    name: Package
+    needs: compile
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
       - name: Checkout CI scripts
         uses: actions/checkout@v6
         with:
           repository: mjonuschat/prusaslicer-ci
           token: ${{ secrets.CI_REPO_TOKEN }}
           path: .ci
-
-      - name: Setup GitHub environment
+      - name: Set version
+        shell: bash
         run: |
           ver_pure=$(grep 'set(SLIC3R_VERSION' version.inc | cut -d '"' -f2)
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             ver="PR-${{ github.event.number }}"
           else
             ver="$ver_pure+BOSS"
           fi
-          echo "ver=$ver" >> $GITHUB_ENV
-          echo "ver_pure=$ver_pure" >> $GITHUB_ENV
-          echo "date=$(date +'%Y%m%d')" >> $GITHUB_ENV
-        shell: bash
-
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v2
+          echo "ver=$ver" >> "$GITHUB_ENV"
+          echo "date=$(date +'%Y%m%d')" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
         with:
-          cmake-version: '3.31'
-
-      - name: Install dependencies
+          name: macos-unsigned
+          path: incoming
+      - name: Unpack app
         run: |
-          brew install automake git gettext libtool texinfo m4 zlib
-
-      - name: Select Xcode Version
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '26.6'
-
-      # actions/cache builds its entry version from the cached path and
-      # the compression tool on the runner. Restore and save must see the
-      # same zstd state. If they do not, save writes a gzip entry that no
-      # restore can find.
-      - name: Uninstall zstd
-        run: |
-          brew uninstall --ignore-dependencies zstd || true
-
-      - name: Determine Cache Keys
-        id: cache-keys
-        run: |
-          echo cache-path=${{ github.workspace }}/deps/build/destdir >> "$GITHUB_OUTPUT"
-          echo cache-key=${{ runner.os }}_arm64-deps-${{ hashFiles('deps/**/CMakeLists.txt', 'deps/**/*.cmake', 'deps/**/*.patch') }} >> "$GITHUB_OUTPUT"
-
-      - name: Restore build dependencies cache
-        id: cache-build-deps-restore
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ steps.cache-keys.outputs.cache-path }}
-          key: ${{ steps.cache-keys.outputs.cache-key }}
-
-      - name: Build PrusaSlicer (BOSS) Dependencies
-        if: steps.cache-build-deps-restore.outputs.cache-hit != 'true'
-        working-directory: ${{ github.workspace }}
-        run: |
-          cmake -P build.cmake -- --target deps --arch arm64
-
-      - name: Save build dependencies cache
-        id: cache-build-deps-save
-        if: steps.cache-build-deps-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ steps.cache-keys.outputs.cache-path }}
-          key: ${{ steps.cache-build-deps-restore.outputs.cache-primary-key }}
-
-      - name: Install zstd
-        if: always()
-        env:
-          HOMEBREW_CURL_PATH: /usr/bin/curl
-        run: |
-          brew install zstd
-
-      - name: Build PrusaSlicer (BOSS)
-        working-directory: ${{ github.workspace }}
-        run: |
-          cmake -P build.cmake -- --target install --arch arm64 ${{ startsWith(github.ref, 'refs/heads/build/') && '--no-tests' || '' }}
-
+          mkdir -p build/PrusaSlicer/bin
+          tar -xzf incoming/macos-unsigned.tar.gz -C build/PrusaSlicer/bin
+          app=build/PrusaSlicer/bin/PrusaSlicer.app
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$executable"
       - name: Install rcodesign
-        if: (github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/'))
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/')
         env:
-          RCODESIGN_VERSION: "0.29.0"
+          RCODESIGN_VERSION: '0.29.0'
           RCODESIGN_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
         run: |
           archive="apple-codesign-${RCODESIGN_VERSION}-aarch64-apple-darwin"
@@ -109,13 +97,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
           brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-
-      # rcodesign reads the certificate from a file, so no keychain is created
-      # or unlocked. Notarization gets the Apple ID credentials directly for the
-      # same reason: notarytool store-credentials writes to a keychain.
-      - name: Bundle PrusaSlicer (BOSS) release build
-        if: (github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/'))
-        working-directory: ${{ github.workspace }}
+      - name: Sign and notarize release
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/')
         env:
           BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
@@ -130,32 +113,24 @@ jobs:
           trap 'rm -f "$CERTIFICATE_PATH" "$PASSWORD_PATH" "$IDENTITY_PATH"' EXIT
           echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERTIFICATE_PATH"
           printf '%s' "$P12_PASSWORD" > "$PASSWORD_PATH"
-          # rcodesign cannot read the AES-256 encoding that OpenSSL 3 writes by default.
-          # -legacy reads that encoding and the older one that Keychain Access writes.
           "$(brew --prefix openssl@3)/bin/openssl" pkcs12 -legacy -in "$CERTIFICATE_PATH" -passin file:"$PASSWORD_PATH" -nodes -out "$IDENTITY_PATH"
-
-          APP="${{ github.workspace }}/build/PrusaSlicer/bin/PrusaSlicer.app"
+          APP="$GITHUB_WORKSPACE/build/PrusaSlicer/bin/PrusaSlicer.app"
           DMG="PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg"
-
-          rcodesign sign --pem-file "$IDENTITY_PATH" --code-signature-flags runtime --entitlements-xml-file "${{ github.workspace }}/.ci/.github/scripts/disable_validation.entitlements" "$APP"
+          rcodesign sign --pem-file "$IDENTITY_PATH" --code-signature-flags runtime --entitlements-xml-file "$GITHUB_WORKSPACE/.ci/.github/scripts/disable_validation.entitlements" "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
-          ln -s /Applications "${{ github.workspace }}/build/PrusaSlicer/bin/Applications"
-          hdiutil create -volname "PrusaSlicer" -srcfolder "${{ github.workspace }}/build/PrusaSlicer/bin" -ov -format UDZO "$DMG"
+          ln -s /Applications "$GITHUB_WORKSPACE/build/PrusaSlicer/bin/Applications"
+          hdiutil create -volname PrusaSlicer -srcfolder "$GITHUB_WORKSPACE/build/PrusaSlicer/bin" -ov -format UDZO "$DMG"
           rcodesign sign --pem-file "$IDENTITY_PATH" --code-signature-flags runtime "$DMG"
           codesign --verify --strict --verbose=2 "$DMG"
           xcrun notarytool submit "$DMG" --apple-id "$APPLE_DEV_ACCOUNT" --team-id "$TEAM_ID" --password "$APP_PWD" --wait
           xcrun stapler staple "$DMG"
           xcrun stapler validate "$DMG"
-
-      - name: Bundle PrusaSlicer (BOSS) development build
-        if: (github.ref != 'refs/heads/boss' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/build/'))
-        working-directory: ${{ github.workspace }}
+      - name: Package development build
+        if: github.ref != 'refs/heads/boss' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/build/')
         run: |
-          ln -s /Applications ${{ github.workspace }}/build/PrusaSlicer/bin/Applications
-          hdiutil create -volname "PrusaSlicer" -srcfolder ${{ github.workspace }}/build/PrusaSlicer/bin -ov -format UDZO PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg
-
-      - name: Upload MacOS PrusaSlicer (BOSS)
-        uses: actions/upload-artifact@v7
+          ln -s /Applications "$GITHUB_WORKSPACE/build/PrusaSlicer/bin/Applications"
+          hdiutil create -volname PrusaSlicer -srcfolder "$GITHUB_WORKSPACE/build/PrusaSlicer/bin" -ov -format UDZO "PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg"
+      - uses: actions/upload-artifact@v7
         with:
           name: PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}
-          path: ${{ github.workspace }}/PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg
+          path: PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg

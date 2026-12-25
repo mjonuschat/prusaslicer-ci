@@ -4,173 +4,131 @@ on:
   workflow_call:
 
 jobs:
-  build_windows:
+  compile:
     name: Compile
-    runs-on: [self-hosted, Windows, X64]
+    runs-on: [self-hosted, linux, heavy]
     environment: ${{ github.event_name == 'pull_request' && 'self-hosted-approval' || '' }}
     env:
-      date:
-      ver:
-      ver_pure:
-
+      IMAGE: zot.sharks-with-lasers.net/mjonuschat/windows-cross@sha256:fce44028df4c1b2d3435bbadd6d2e443dbadd6266a65cfa83f8153f995cd0f71
+      TOOLCHAIN: cmake/boss/toolchain-windows-x64-clangcl.cmake
     steps:
-      - name: Clean build artifacts from previous runs
+      - uses: actions/checkout@v6
+      - name: Identify SDK
+        id: sdk
         run: |
-          Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
-        shell: pwsh
-
-      - name: Disable Windows Defender real-time monitoring
+          id=$(sha256sum /opt/windows-sdk/VERSION)
+          echo "id=${id:0:16}" >> "$GITHUB_OUTPUT"
+      - name: Start build container
         run: |
-          try {
-            Set-MpPreference -DisableRealtimeMonitoring $true
-          } catch {
-            Write-Host "Could not disable Windows Defender real-time monitoring: $_"
-          }
-        shell: pwsh
+          docker run -d --name build --memory=10g --memory-swap=10g \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=6 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0="$PWD" \
+            -v "$PWD:$PWD" -w "$PWD" -v /opt/windows-sdk:/opt/windows-sdk:ro \
+            "$IMAGE" sleep infinity
+      - name: Restore dependency cache
+        id: deps-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: deps/build/destdir
+          key: cross-windows_x64-${{ steps.sdk.outputs.id }}-${{ env.IMAGE }}-${{ hashFiles('deps/**', '!deps/build/**', 'build.cmake', env.TOOLCHAIN, 'cmake/toolchain-msvc-ninja.cmake') }}
+      - name: Build dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: docker exec build cmake -P build.cmake -- --os windows --toolchain "$TOOLCHAIN" --target deps
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: deps/build/destdir
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Build app
+        run: docker exec build cmake -P build.cmake -- --os windows --toolchain "$TOOLCHAIN" --no-tests --target slicer
+      - name: Pack app
+        run: docker exec build cmake -DBUILD_DIR=build -DOUTPUT=windows-unsigned.zip -P cmake/boss/pack-windows-portable.cmake
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-unsigned
+          path: windows-unsigned.zip
+          compression-level: 0
+          retention-days: 1
 
-      - name: Checkout
-        uses: actions/checkout@v6
-
+  package:
+    name: Package
+    needs: compile
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
       - name: Checkout CI scripts
         uses: actions/checkout@v6
         with:
           repository: mjonuschat/prusaslicer-ci
           token: ${{ secrets.CI_REPO_TOKEN }}
           path: .ci
-
-      - name: Setup GitHub environment
+      - name: Set version
+        shell: pwsh
         run: |
-          $date = Get-Date -Format 'yyyyMMdd'
-          $ref = "${{ github.ref }}"
-          $eventName = "${{ github.event_name }}"
-          $prNumber = "${{ github.event.number }}"
           $versionContent = Get-Content version.inc -Raw
-          if ($versionContent -match 'set\(SLIC3R_VERSION "(.*?)"\)') {
-              $ver_pure = $matches[1]
-          }
-          if ($eventName -eq 'pull_request') {
-              $ver = "PR" + $prNumber
-          } else {
-              $ver=$ver_pure + "+BOSS"
-          }
-
-          echo "ver=$ver" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
-          echo "ver_pure=$ver_pure" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
-          echo "date=$date" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
-          echo "date: $date version: $ver"
-        shell: pwsh
-
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v2
+          if ($versionContent -notmatch 'set\(SLIC3R_VERSION "(.*?)"\)') { throw 'Version not found' }
+          $ver = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { "PR$((Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).number)" } else { "$($matches[1])+BOSS" }
+          "ver=$ver" >> $env:GITHUB_ENV
+          "date=$(Get-Date -Format yyyyMMdd)" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@v8
         with:
-          cmake-version: '3.31'
-
-      - name: Setup MSVC
-        uses: egor-tensin/vs-shell@v2
-
-      - name: Install Strawberry Perl
-        run: |
-            choco install strawberryperl
+          name: windows-unsigned
+          path: incoming
+      - name: Stage app
         shell: pwsh
-
-      - name: Install Inno Setup
         run: |
-          choco install innosetup
+          Expand-Archive incoming/windows-unsigned.zip incoming/unpacked
+          New-Item -ItemType Directory -Force build/src | Out-Null
+          Copy-Item -Recurse incoming/unpacked/PrusaSlicer/* build/src/
+          if (-not (Test-Path build/src/PrusaSlicer.exe)) { throw 'Packaged launcher is missing' }
+      - name: Provide Mesa fallback
         shell: pwsh
-
-      - name: Determine Cache Keys
-        id: cache-keys
+        working-directory: build/src
         run: |
-          echo cache-path=${{ github.workspace }}/deps/build/destdir >> $ENV:GITHUB_OUTPUT
-          echo cache-key=${{ runner.os }}-deps-${{ hashFiles('deps/**/CMakeLists.txt', 'deps/**/*.cmake', 'deps/**/*.patch') }} >> $ENV:GITHUB_OUTPUT
-        shell: pwsh
-
-      - name: Restore build dependencies cache
-        id: cache-build-deps-restore
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ steps.cache-keys.outputs.cache-path }}
-          key: ${{ steps.cache-keys.outputs.cache-key }}
-
-      - name: Build PrusaSlicer (BOSS) Dependencies
-        if: steps.cache-build-deps-restore.outputs.cache-hit != 'true'
-        working-directory: ${{ github.workspace }}
-        run: |
-          cmake -P build.cmake -- --target deps
-        shell: pwsh
-
-      - name: Save build dependencies cache
-        id: cache-build-deps-save
-        if: steps.cache-build-deps-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ steps.cache-keys.outputs.cache-path }}
-          key: ${{ steps.cache-build-deps-restore.outputs.cache-primary-key }}
-
-      - name: Build PrusaSlicer (BOSS)
-        working-directory: ${{ github.workspace }}
-        run: |
-          cmake -P build.cmake -- --target slicer ${{ startsWith(github.ref, 'refs/heads/build/') && '--no-tests' || '' }}
-        shell: pwsh
-
-      - name: Stage launcher binary for packaging
-        working-directory: ${{ github.workspace }}/build/src
-        run: |
-          copy slic3r-app-launcher\slic3r-app-launcher.exe PrusaSlicer.exe
-          copy slic3r-app-launcher\libgmp-10.dll .
-          copy slic3r-app-launcher\libmpfr-4.dll .
-          copy slic3r-app-launcher\OCCTWrapper.dll .
-          copy slic3r-app-launcher\WebView2Loader.dll .
-          New-Item -ItemType Junction -Path resources -Target "$PWD\slic3r-app-launcher\resources"
-        shell: pwsh
-
-      - name: Provide Mesa software OpenGL fallback
-        working-directory: ${{ github.workspace }}/build/src
-        run: |
-          mkdir mesa
-          curl -L -o mesa.7z https://download.qt.io/development_releases/prebuilt/llvmpipe/windows/opengl32sw-64-mesa_12_0_rc2.7z
+          New-Item -ItemType Directory mesa | Out-Null
+          curl.exe -fL -o mesa.7z https://download.qt.io/development_releases/prebuilt/llvmpipe/windows/opengl32sw-64-mesa_12_0_rc2.7z
           7z e mesa.7z -omesa opengl32sw.dll
-          move mesa\opengl32sw.dll mesa\opengl32.dll
-          del mesa.7z
-        shell: pwsh
-
-      - name: Resolve VC++ runtime path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item mesa/opengl32sw.dll mesa/opengl32.dll
+          Remove-Item mesa.7z
+      - name: Resolve VC++ runtime
         id: vcrt
-        run: |
-          $crtPath = Get-ChildItem "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" -Directory | Select-Object -First 1
-          echo "crt-path=$($crtPath.FullName)" >> $ENV:GITHUB_OUTPUT
-          echo "Resolved VC++ CRT path: $($crtPath.FullName)"
         shell: pwsh
-
-      - name: Copy VC++ runtime for portable zip
-        working-directory: ${{ github.workspace }}/build/src
         run: |
-          copy "${{ steps.vcrt.outputs.crt-path }}\vcruntime140.dll" .
-          copy "${{ steps.vcrt.outputs.crt-path }}\vcruntime140_1.dll" .
-          copy "${{ steps.vcrt.outputs.crt-path }}\msvcp140.dll" .
-          copy "${{ steps.vcrt.outputs.crt-path }}\msvcp140_codecvt_ids.dll" .
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Redist.14.Latest -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio with VC++ redistributables not found' }
+          $root = Join-Path $vs 'VC\Redist\MSVC'
+          # This folder also holds aliases such as v143.
+          $crt = Get-ChildItem $root -Directory | Where-Object Name -Match '^\d+(\.\d+)+$' | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Get-ChildItem "$($_.FullName)\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if (-not $crt) { throw 'VC++ runtime not found' }
+          "crt-path=$($crt.FullName)" >> $env:GITHUB_OUTPUT
+      - name: Copy runtime
         shell: pwsh
-
+        run: |
+          foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_codecvt_ids.dll')) {
+            Copy-Item -ErrorAction Stop "${{ steps.vcrt.outputs.crt-path }}\$dll" build/src/
+          }
       - name: Create installer
+        shell: pwsh
         run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Alias iscc "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           iscc /DBuildDir="${{ github.workspace }}\build\src" /DVersion="${{ env.ver }}" /DVCRedistCRT="${{ steps.vcrt.outputs.crt-path }}" /DOutputDir="${{ github.workspace }}\build" "${{ github.workspace }}\.ci\.github\scripts\installer.iss"
-        shell: pwsh
-
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Pack portable app
-        working-directory: ${{ github.workspace }}/build/src
-        run: |
-          7z a -tzip ${{ github.workspace }}\build\PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip resources *.exe *.dll mesa/opengl32.dll
-          7z l ${{ github.workspace }}\build\PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip
+        working-directory: build/src
         shell: pwsh
-
-      - name: Upload PrusaSlicer (BOSS) Portable
-        uses: actions/upload-artifact@v7
+        run: |
+          7z a -tzip "${{ github.workspace }}\build\PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip" resources *.exe *.dll mesa/opengl32.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
         with:
           name: PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}
-          path: ${{ github.workspace }}\build\PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip
-
-      - name: Upload PrusaSlicer (BOSS) Installer
-        uses: actions/upload-artifact@v7
+          path: build/PrusaSlicer-${{ env.ver }}+win64-${{ env.date }}.zip
+      - uses: actions/upload-artifact@v7
         with:
           name: PrusaSlicer-Installer-${{ env.ver }}+win64-${{ env.date }}
-          path: ${{ github.workspace }}\build\PrusaSlicer-Installer-*.exe
+          path: build/PrusaSlicer-Installer-*.exe
