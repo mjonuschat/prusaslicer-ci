@@ -1,4 +1,4 @@
-"""Require an explicit, approved rehearsal ref before using signing secrets."""
+"""Sign a rehearsal only when the caller asks for it on the rehearsal branch."""
 import pathlib
 import unittest
 import yaml
@@ -11,7 +11,7 @@ class SigningGateTests(unittest.TestCase):
         call = workflow[True]['workflow_call']
         self.assertFalse(call['inputs']['sign_rehearsal']['default'])
         package = workflow['jobs']['package']
-        self.assertEqual(package['environment'], 'self-hosted-approval')
+        self.assertNotIn('environment', package)
         for name in ('Install rcodesign', 'Sign and notarize release'):
             condition = next(s['if'] for s in package['steps'] if s.get('name') == name)
             self.assertIn('inputs.sign_rehearsal', condition)

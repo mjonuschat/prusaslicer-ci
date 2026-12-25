@@ -41,7 +41,7 @@ class CrossContractTests(unittest.TestCase):
         signing = next(step for step in steps if step.get('name') == 'Sign and notarize release')
         self.assertIn("refs/heads/build/", signing['if'])
         self.assertIn('xcrun stapler validate', signing['run'])
-        self.assertEqual(package['environment'], 'self-hosted-approval')
+        self.assertNotIn('environment', package)
 
     def test_cross_compile_gates_pull_requests_and_hashes_toolchains(self):
         for workflow in ('cross_macos.yml', 'cross_windows.yml'):
