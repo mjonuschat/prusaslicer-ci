@@ -24,6 +24,9 @@ class CrossContractTests(unittest.TestCase):
         stage = next(step['run'] for step in package['steps'] if step.get('name') == 'Stage app')
         self.assertIn('PrusaSlicer.exe', stage)
         self.assertIn('Test-Path', stage)
+        runtime = next(step['run'] for step in package['steps'] if step.get('name') == 'Resolve VC++ runtime')
+        self.assertIn('vswhere.exe', runtime)
+        self.assertNotIn('Visual Studio\\2022\\Enterprise', runtime)
         installer = (ROOT / '.github/scripts/installer.iss').read_text()
         self.assertIn('OutputBaseFilename=PrusaSlicer-Installer-{#Version}', installer)
 
@@ -44,6 +47,9 @@ class CrossContractTests(unittest.TestCase):
         for workflow in ('cross_macos.yml', 'cross_windows.yml'):
             with self.subTest(workflow=workflow):
                 compile_job = jobs(workflow)['compile']
+                sdk = next(step['run'] for step in compile_job['steps'] if step.get('name') == 'Identify SDK')
+                self.assertIn('id=$(sha256sum ', sdk)
+                self.assertIn('"id=${id:0:16}"', sdk)
                 self.assertIn('self-hosted-approval', compile_job['environment'])
                 cache = next(step for step in compile_job['steps']
                              if step.get('uses', '').startswith('actions/cache/restore@'))

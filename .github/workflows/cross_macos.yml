@@ -19,7 +19,9 @@ jobs:
       - uses: actions/checkout@v6
       - name: Identify SDK
         id: sdk
-        run: echo "id=$(sha256sum /opt/macos-sdk/MacOSX15.5.sdk/SDKSettings.plist | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: |
+          id=$(sha256sum /opt/macos-sdk/MacOSX15.5.sdk/SDKSettings.plist)
+          echo "id=${id:0:16}" >> "$GITHUB_OUTPUT"
       - name: Start build container
         run: |
           docker run -d --name build --memory=10g --memory-swap=10g \
