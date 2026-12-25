@@ -2,10 +2,6 @@ name: Cross-build macOS
 
 on:
   workflow_call:
-    inputs:
-      sign_rehearsal:
-        type: boolean
-        default: false
 
 jobs:
   compile:
@@ -90,7 +86,7 @@ jobs:
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           test -x "$app/Contents/MacOS/$executable"
       - name: Install rcodesign
-        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/') || (inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/')
         env:
           RCODESIGN_VERSION: '0.29.0'
           RCODESIGN_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
@@ -102,7 +98,7 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
           brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
       - name: Sign and notarize release
-        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/') || (inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        if: github.ref == 'refs/heads/boss' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/build/')
         env:
           BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
@@ -130,7 +126,7 @@ jobs:
           xcrun stapler staple "$DMG"
           xcrun stapler validate "$DMG"
       - name: Package development build
-        if: github.ref != 'refs/heads/boss' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/build/') && !(inputs.sign_rehearsal && github.ref == 'refs/heads/cross-release-rehearsal')
+        if: github.ref != 'refs/heads/boss' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/build/')
         run: |
           ln -s /Applications "$GITHUB_WORKSPACE/build/PrusaSlicer/bin/Applications"
           hdiutil create -volname PrusaSlicer -srcfolder "$GITHUB_WORKSPACE/build/PrusaSlicer/bin" -ov -format UDZO "PrusaSlicer-${{ env.ver }}+MacOS-${{ env.date }}.dmg"
