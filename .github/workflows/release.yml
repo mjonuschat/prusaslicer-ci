@@ -9,65 +9,6 @@ permissions:
   id-token: write
 
 jobs:
-  create_nightly:
-    name: Create Nightly Release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    if: github.ref == 'refs/heads/boss'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Checkout CI scripts
-        uses: actions/checkout@v6
-        with:
-          repository: mjonuschat/prusaslicer-ci
-          token: ${{ secrets.CI_REPO_TOKEN }}
-          ref: legacy
-          path: .ci
-
-      - name: Get PrusaSlicer Version
-        run: |
-          ver_pure=$(grep 'set(SLIC3R_VERSION' version.inc | cut -d '"' -f2)
-          echo "ver_pure=$ver_pure" >> $GITHUB_ENV
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: PrusaSlicer-*BOSS*
-          merge-multiple: true
-
-      - name: Delete existing nightly release
-        run: |
-          gh release delete nightly --cleanup-tag --yes --repo $GITHUB_REPOSITORY || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate a changelog
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: ${{ github.workspace }}/.ci/.github/cliff.toml
-          args: --unreleased --verbose --output ${{ runner.temp }}/CHANGELOG.md
-
-      - uses: ncipollo/release-action@v1
-        with:
-          artifacts: "PrusaSlicer-*BOSS+win64*,PrusaSlicer-Installer-*BOSS*,PrusaSlicer-*BOSS+MacOS-universal*,PrusaSlicer-*+BOSS+Linux*"
-          allowUpdates: false
-          artifactErrorsFailBuild: true
-          bodyFile: ${{ runner.temp }}/CHANGELOG.md
-          commit: ${{ github.sha }}
-          draft: false
-          makeLatest: false
-          prerelease: true
-          name: PrusaSlicer (BOSS) Nightly Build
-          removeArtifacts: true
-          replacesArtifacts: true
-          immutableCreate: true
-          tag: nightly
-
   create_release:
     name: Create PrusaSlicer (BOSS) GitHub Release
     runs-on: ubuntu-latest
