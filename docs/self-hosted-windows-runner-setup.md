@@ -133,7 +133,7 @@ Clone and do a test build:
 
 ```cmd
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-git clone --depth 1 --branch boss https://github.com/mjonuschat/PrusaSlicer.git C:\PrusaSlicer
+git clone --depth 1 --branch boss-legacy https://github.com/mjonuschat/PrusaSlicer.git C:\PrusaSlicer
 cd C:\PrusaSlicer
 cmake -P build.cmake
 ```
@@ -149,7 +149,7 @@ The Windows build workflow requires a `self-hosted-approval` environment on the 
 3. Enable **Required reviewers** and add trusted maintainers
 4. Save protection rules
 
-Push-triggered builds (to `boss` and `release/*`) bypass this gate automatically.
+Push-triggered builds (to `boss-legacy` and `release/*`) bypass this gate automatically.
 
 ## GitHub Actions Runner Agent
 
