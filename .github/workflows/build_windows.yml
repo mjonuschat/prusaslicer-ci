@@ -6,19 +6,13 @@ on:
 jobs:
   build_windows:
     name: Compile
-    runs-on: [self-hosted, Windows, X64]
-    environment: ${{ github.event_name == 'pull_request' && 'self-hosted-approval' || '' }}
+    runs-on: windows-2025
     env:
       date:
       ver:
       ver_pure:
 
     steps:
-      - name: Clean build artifacts from previous runs
-        run: |
-          Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
-        shell: pwsh
-
       - name: Disable Windows Defender real-time monitoring
         run: Set-MpPreference -DisableRealtimeMonitoring $true
         shell: pwsh
